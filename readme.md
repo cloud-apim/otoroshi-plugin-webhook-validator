@@ -14,9 +14,10 @@ The plugin:
 4. Computes `HMAC-<algorithm>(secret, signingPayload)` using the configured secret and algorithm.
 5. Prepends the configured prefix to the hex-encoded hash to form the expected signature.
 6. Optionally extracts the actual signatures from the header value using a regex (e.g. `v1=([^,]+)` for Stripe, which sends several of them while a secret is being replaced).
-7. Compares the result (constant-time, to prevent timing attacks) against the extracted signatures, one of them being enough, or against the raw signature header value.
-8. Forwards the request to your backend unchanged when the signature is valid.
-9. Returns **401 Unauthorized** when the signature is missing, the timestamp cannot be resolved, or the signature is invalid.
+7. When `timestamp_tolerance` is set, refuses the webhooks whose timestamp is too far from now.
+8. Compares the result (constant-time, to prevent timing attacks) against the extracted signatures, one of them being enough, or against the raw signature header value.
+9. Forwards the request to your backend unchanged when the signature is valid.
+10. Returns **401 Unauthorized** when the signature is missing, the timestamp cannot be resolved or is out of tolerance, or the signature is invalid.
 
 ## Create a route to receive GitHub webhooks
 
@@ -115,6 +116,7 @@ $ curl -X POST 'http://otoroshi-api.oto.tools:8080/api/routes' \
           "prefix": "",
           "signing_payload_template": "{timestamp}.{body}",
           "timestamp_extraction_regex": "t=([^,]+)",
+          "timestamp_tolerance": 300,
           "signature_extraction_regex": "v1=([^,]+)"
         }
       }
@@ -152,7 +154,8 @@ $ curl -X POST 'http://otoroshi-api.oto.tools:8080/api/routes' \
           "algorithm": "HmacSHA256",
           "prefix": "v0=",
           "signing_payload_template": "v0:{timestamp}:{body}",
-          "timestamp_header": "X-Slack-Request-Timestamp"
+          "timestamp_header": "X-Slack-Request-Timestamp",
+          "timestamp_tolerance": 300
         }
       }
     ]
@@ -170,6 +173,7 @@ $ curl -X POST 'http://otoroshi-api.oto.tools:8080/api/routes' \
 | `signing_payload_template`   | `string` | no       | `{body}`                 | Template for the HMAC input. Supports `{body}` (raw body) and `{timestamp}`. Examples: `{timestamp}.{body}` (Stripe), `v0:{timestamp}:{body}` (Slack). |
 | `timestamp_header`           | `string` | no       | `""`                     | Name of a separate HTTP header containing the timestamp (e.g. `X-Slack-Request-Timestamp` for Slack).                               |
 | `timestamp_extraction_regex` | `string` | no       | `""`                     | Regex with one capture group to extract the timestamp from the **signature header** value (e.g. `t=([^,]+)` for Stripe).             |
+| `timestamp_tolerance`        | `number` | no       | `0`                      | How far from now the timestamp can be, in seconds, before or after (e.g. `300`). `0` accepts a webhook whatever its age. Needs `{timestamp}` in `signing_payload_template`. |
 | `signature_extraction_regex` | `string` | no       | `""`                     | Regex with one capture group to extract the actual signature from the **signature header** value (e.g. `v1=([^,]+)` for Stripe). Every match is tried. When empty the full header value is used. |
 
 ```json
@@ -180,6 +184,7 @@ $ curl -X POST 'http://otoroshi-api.oto.tools:8080/api/routes' \
   "signing_payload_template": "{body}",
   "timestamp_header": "",
   "timestamp_extraction_regex": "",
+  "timestamp_tolerance": 0,
   "signature_extraction_regex": ""
 }
 ```
@@ -199,15 +204,18 @@ $ curl -X POST 'http://otoroshi-api.oto.tools:8080/api/routes' \
 |--------|------------------------------------------------|---------|
 | forwarded to backend | –                                              | Signature is valid, request is passed through unchanged. |
 | `401 Unauthorized` | `{ "error": "missing xxxx header" }`           | The signature header was not present in the incoming request. |
-| `401 Unauthorized` | `{ "error": "missing timestamp" }`             | The timestamp could not be resolved (missing header or regex did not match). |
+| `401 Unauthorized` | `{ "error": "missing timestamp" }`             | The timestamp could not be resolved (missing header or regex did not match), or `timestamp_tolerance` is set and `signing_payload_template` has no `{timestamp}`. |
+| `401 Unauthorized` | `{ "error": "invalid timestamp" }`             | `timestamp_tolerance` is set and the timestamp is not a number of seconds or milliseconds since 1970. |
+| `401 Unauthorized` | `{ "error": "timestamp out of tolerance" }`    | The timestamp is further from now than `timestamp_tolerance`. |
 | `401 Unauthorized` | `{ "error": "invalid signature" }`             | The computed HMAC does not match the header value. |
 | `401 Unauthorized` | `{ "error": "webhook secret not configured" }` | The plugin `secret` field is empty. |
-| `401 Unauthorized` | `{ "error": "invalid webhook configuration" }` | The `algorithm` does not exist or a regex cannot be read: the logs say which. |
+| `401 Unauthorized` | `{ "error": "invalid webhook configuration" }` | The `algorithm` does not exist, or a regex or the `timestamp_tolerance` cannot be read: the logs say which. |
 
 
 ## Security notes
 
 - The plugin uses **constant-time byte comparison** (`MessageDigest.isEqual`) to prevent timing-based side-channel attacks.
+- Set `timestamp_tolerance` when the provider signs a timestamp (Stripe and Slack do, and use 5 minutes in their documentation): a webhook that somebody has seen cannot be sent again later. Within the tolerance a webhook can still come twice, so your backend should look at its identifier.
 
 ## Build
 

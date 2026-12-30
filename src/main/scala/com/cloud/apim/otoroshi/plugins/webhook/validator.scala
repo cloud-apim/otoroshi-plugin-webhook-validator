@@ -37,6 +37,7 @@ case class WebhookValidatorConfig(
   timestampHeader: String          = "",
   timestampExtractionRegex: String = "",
   signatureExtractionRegex: String = "",
+  timestampTolerance: Long         = 0L,
 ) extends NgPluginConfig {
   def json: JsValue = WebhookValidatorConfig.format.writes(this)
   def effectivePrefix: String = prefix.getOrElse(WebhookValidatorConfig.defaultPrefix(algorithm))
@@ -52,6 +53,7 @@ object WebhookValidatorConfig {
       "signing_payload_template"  -> o.signingPayloadTemplate,
       "timestamp_header"          -> o.timestampHeader,
       "timestamp_extraction_regex"-> o.timestampExtractionRegex,
+      "timestamp_tolerance"       -> o.timestampTolerance,
       "signature_extraction_regex"-> o.signatureExtractionRegex,
     ) ++ o.prefix.map(prefix => Json.obj("prefix" -> prefix)).getOrElse(Json.obj()) // the engine completes the config of a route with the default one, which must not bring a prefix
     override def reads(json: JsValue): JsResult[WebhookValidatorConfig] = Try {
@@ -64,6 +66,7 @@ object WebhookValidatorConfig {
         timestampHeader          = json.select("timestamp_header").asOpt[String].getOrElse(""),
         timestampExtractionRegex = json.select("timestamp_extraction_regex").asOpt[String].getOrElse(""),
         signatureExtractionRegex = json.select("signature_extraction_regex").asOpt[String].getOrElse(""),
+        timestampTolerance       = json.select("timestamp_tolerance").asOpt[JsValue].map(readSeconds).getOrElse(0L),
       )
       // an algorithm that does not exist or a wrong regex: known here rather than at each call
       Mac.getInstance(config.algorithm)
@@ -73,6 +76,15 @@ object WebhookValidatorConfig {
       case Failure(e) => JsError(e.getMessage)
       case Success(e) => JsSuccess(e)
     }
+  }
+
+  // a number, or a string that has one when it comes from an expression. Anything else makes the config unreadable
+  private def readSeconds(json: JsValue): Long = json match {
+    case JsNumber(value)                  => value.toLongExact
+    case JsString(value) if value.isBlank => 0L
+    case JsString(value)                  => value.trim.toLong
+    case JsNull                           => 0L
+    case value                            => throw new IllegalArgumentException(s"'$value' is not a number of seconds")
   }
 
   def defaultPrefix(algorithm: String): String = algorithm.toLowerCase match {
@@ -87,7 +99,8 @@ object WebhookValidatorConfig {
   val configFlow: Seq[String] = Seq(
     "secret", "signature_header", "algorithm", "prefix",
     "signing_payload_template", "timestamp_header",
-    "timestamp_extraction_regex", "signature_extraction_regex",
+    "timestamp_extraction_regex", "timestamp_tolerance",
+    "signature_extraction_regex",
   )
   val configSchema: Option[JsObject] = Some(Json.obj(
     "secret"           -> Json.obj("type" -> "password", "label" -> "Webhook Secret"),
@@ -108,6 +121,11 @@ object WebhookValidatorConfig {
     "signing_payload_template"   -> Json.obj("type" -> "string", "label" -> "Signing Payload Template (use {body} and {timestamp})"),
     "timestamp_header"           -> Json.obj("type" -> "string", "label" -> "Timestamp Header (e.g. X-Slack-Request-Timestamp)"),
     "timestamp_extraction_regex" -> Json.obj("type" -> "string", "label" -> "Regex to extract timestamp from signature header (e.g. t=([^,]+))"),
+    "timestamp_tolerance"        -> Json.obj(
+      "type"  -> "number",
+      "label" -> "Timestamp Tolerance (e.g. 300, 0 to accept a webhook whatever its age)",
+      "props" -> Json.obj("suffix" -> "seconds"),
+    ),
     "signature_extraction_regex" -> Json.obj("type" -> "string", "label" -> "Regex to extract signature from signature header (e.g. v1=([^,]+))"),
   ))
 }
@@ -136,6 +154,36 @@ object WebhookSignature {
     mac.init(new SecretKeySpec(config.secret.getBytes(StandardCharsets.UTF_8), config.algorithm))
     config.effectivePrefix + mac.doFinal(payload(config.signingPayloadTemplate, body, timestamp).toArray).hex
   }
+}
+
+object WebhookTimestamp {
+
+  // some providers send milliseconds: until the year 5138, a timestamp in seconds has fewer digits than that
+  private val firstMillis = 100000000000L
+
+  private def toMillis(timestamp: String): Option[Long] =
+    Some(timestamp.trim)
+      .filter(value => value.nonEmpty && value.forall(c => c >= '0' && c <= '9'))
+      .flatMap(_.toLongOption)
+      .map(value => if (value < firstMillis) value * 1000L else value)
+
+  /**
+   * Tells why a webhook is too far from now, before or after, so that who has seen one cannot send it again later.
+   *
+   * @param timestamp what the provider sent, in seconds or in milliseconds since 1970
+   * @param signed whether the timestamp is part of what is signed: it proves nothing otherwise
+   * @param tolerance in seconds, 0 for no check
+   * @param now in milliseconds
+   */
+  def error(timestamp: String, signed: Boolean, tolerance: Long, now: Long): Option[String] =
+    if (tolerance <= 0L) None
+    else if (!signed) Some("missing timestamp")
+    else
+      toMillis(timestamp) match {
+        case None                                                           => Some("invalid timestamp")
+        case Some(sent) if Math.abs(now - sent).toDouble / 1000 > tolerance => Some("timestamp out of tolerance")
+        case Some(_)                                                        => None
+      }
 }
 
 class WebhookPayloadValidator extends NgRequestTransformer {
@@ -194,11 +242,21 @@ class WebhookPayloadValidator extends NgRequestTransformer {
               config.timestampExtractionRegex.r.findFirstMatchIn(rawSignatureHeader).map(_.group(1))
             else Some("")
 
+          // before the body is read: an old webhook costs nothing
+          val timestampError: Option[String] = timestampOpt.flatMap { timestamp =>
+            WebhookTimestamp.error(timestamp, needsTimestamp, config.timestampTolerance, System.currentTimeMillis())
+          }
+
           timestampOpt match {
             case None =>
               val source = if (config.timestampHeader.nonEmpty) s"header '${config.timestampHeader}'" else s"signature header via regex '${config.timestampExtractionRegex}'"
               if (logger.isDebugEnabled) logger.debug(s"[Webhook Validator] missing timestamp from $source")
               Left(Results.Unauthorized(Json.obj("error" -> s"missing timestamp"))).vfuture
+            case Some(_) if timestampError.isDefined =>
+              val error = timestampError.getOrElse("invalid timestamp")
+              val hint  = if (needsTimestamp) "" else ": 'timestamp_tolerance' needs {timestamp} in 'signing_payload_template'"
+              logger.warn(s"[Webhook Validator] rejecting request, $error$hint")
+              Left(Results.Unauthorized(Json.obj("error" -> error))).vfuture
             case Some(timestamp) =>
               ctx.otoroshiRequest.body.runFold(ByteString.empty)(_ ++ _).map { bodyBytes =>
                 val expectedSignature = WebhookSignature.compute(config, bodyBytes, timestamp)
