@@ -12,6 +12,7 @@ import play.api.mvc.{Result, Results}
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.regex.Pattern
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import scala.concurrent.{ExecutionContext, Future}
@@ -31,13 +32,14 @@ case class WebhookValidatorConfig(
   secret: String                   = "",
   signatureHeader: String          = "X-Hub-Signature-256",
   algorithm: String                = "HmacSHA256",
-  prefix: String                   = "sha256=",
+  prefix: Option[String]           = None,
   signingPayloadTemplate: String   = "{body}",
   timestampHeader: String          = "",
   timestampExtractionRegex: String = "",
   signatureExtractionRegex: String = "",
 ) extends NgPluginConfig {
   def json: JsValue = WebhookValidatorConfig.format.writes(this)
+  def effectivePrefix: String = prefix.getOrElse(WebhookValidatorConfig.defaultPrefix(algorithm))
 }
 
 object WebhookValidatorConfig {
@@ -47,24 +49,26 @@ object WebhookValidatorConfig {
       "secret"                    -> o.secret,
       "signature_header"          -> o.signatureHeader,
       "algorithm"                 -> o.algorithm,
-      "prefix"                    -> o.prefix,
       "signing_payload_template"  -> o.signingPayloadTemplate,
       "timestamp_header"          -> o.timestampHeader,
       "timestamp_extraction_regex"-> o.timestampExtractionRegex,
       "signature_extraction_regex"-> o.signatureExtractionRegex,
-    )
+    ) ++ o.prefix.map(prefix => Json.obj("prefix" -> prefix)).getOrElse(Json.obj()) // the engine completes the config of a route with the default one, which must not bring a prefix
     override def reads(json: JsValue): JsResult[WebhookValidatorConfig] = Try {
-      val algo = json.select("algorithm").asOpt[String].getOrElse("HmacSHA256")
-      WebhookValidatorConfig(
+      val config = WebhookValidatorConfig(
         secret                   = json.select("secret").asOpt[String].getOrElse(""),
         signatureHeader          = json.select("signature_header").asOpt[String].getOrElse("X-Hub-Signature-256"),
-        algorithm                = algo,
-        prefix                   = json.select("prefix").asOpt[String].getOrElse(WebhookValidatorConfig.defaultPrefix(algo)),
+        algorithm                = json.select("algorithm").asOpt[String].getOrElse("HmacSHA256"),
+        prefix                   = json.select("prefix").asOpt[String],
         signingPayloadTemplate   = json.select("signing_payload_template").asOpt[String].getOrElse("{body}"),
         timestampHeader          = json.select("timestamp_header").asOpt[String].getOrElse(""),
         timestampExtractionRegex = json.select("timestamp_extraction_regex").asOpt[String].getOrElse(""),
         signatureExtractionRegex = json.select("signature_extraction_regex").asOpt[String].getOrElse(""),
       )
+      // an algorithm that does not exist or a wrong regex: known here rather than at each call
+      Mac.getInstance(config.algorithm)
+      Seq(config.timestampExtractionRegex, config.signatureExtractionRegex).foreach(_.r)
+      config
     } match {
       case Failure(e) => JsError(e.getMessage)
       case Success(e) => JsSuccess(e)
@@ -100,12 +104,38 @@ object WebhookValidatorConfig {
         ),
       ),
     ),
-    "prefix"                     -> Json.obj("type" -> "string", "label" -> "Signature Prefix"),
+    "prefix"                     -> Json.obj("type" -> "string", "label" -> "Signature Prefix (the one of the algorithm when not set, e.g. sha256=)"),
     "signing_payload_template"   -> Json.obj("type" -> "string", "label" -> "Signing Payload Template (use {body} and {timestamp})"),
     "timestamp_header"           -> Json.obj("type" -> "string", "label" -> "Timestamp Header (e.g. X-Slack-Request-Timestamp)"),
     "timestamp_extraction_regex" -> Json.obj("type" -> "string", "label" -> "Regex to extract timestamp from signature header (e.g. t=([^,]+))"),
     "signature_extraction_regex" -> Json.obj("type" -> "string", "label" -> "Regex to extract signature from signature header (e.g. v1=([^,]+))"),
   ))
+}
+
+object WebhookSignature {
+
+  /** The signatures of the header: a provider sends several of them while a secret is being replaced (Stripe does). */
+  def received(header: String, extractionRegex: String): Seq[String] =
+    if (extractionRegex.isEmpty) Seq(header)
+    else {
+      val found = extractionRegex.r.findAllMatchIn(header).map(m => if (m.groupCount > 0) m.group(1) else m.matched).filter(_ != null).toSeq
+      if (found.isEmpty) Seq(header) else found
+    }
+
+  /** What the provider signed, with the bytes of the body as they came: they are not always UTF-8. */
+  def payload(template: String, body: ByteString, timestamp: String): ByteString =
+    if (template.isEmpty) body
+    else
+      template
+        .split(Pattern.quote("{body}"), -1)
+        .map(text => ByteString(text.replace("{timestamp}", timestamp), StandardCharsets.UTF_8))
+        .reduceLeft((before, after) => before ++ body ++ after)
+
+  def compute(config: WebhookValidatorConfig, body: ByteString, timestamp: String): String = {
+    val mac = Mac.getInstance(config.algorithm)
+    mac.init(new SecretKeySpec(config.secret.getBytes(StandardCharsets.UTF_8), config.algorithm))
+    config.effectivePrefix + mac.doFinal(payload(config.signingPayloadTemplate, body, timestamp).toArray).hex
+  }
 }
 
 class WebhookPayloadValidator extends NgRequestTransformer {
@@ -135,24 +165,14 @@ class WebhookPayloadValidator extends NgRequestTransformer {
     ().vfuture
   }
 
-  private def computeHmac(algorithm: String, secret: String, body: ByteString): String = {
-    val mac     = Mac.getInstance(algorithm)
-    val keySpec = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), algorithm)
-    mac.init(keySpec)
-    mac.doFinal(body.toArray).hex
-  }
-
-  private def buildSigningPayload(template: String, bodyBytes: ByteString, timestamp: String): ByteString = {
-    if (template.isEmpty || template == "{body}") {
-      bodyBytes
-    } else {
-      ByteString(template.replace("{timestamp}", timestamp).replace("{body}", bodyBytes.utf8String), "UTF-8")
-    }
-  }
-
   override def transformRequest(ctx: NgTransformerRequestContext)(using env: Env, ec: ExecutionContext, mat: Materializer): Future[Either[Result, NgPluginHttpRequest]] = {
-    val config = ctx.cachedConfig(internalName)(WebhookValidatorConfig.format).getOrElse(WebhookValidatorConfig.default)
-    if (config.secret.isEmpty) {
+    val readConfig = ctx.cachedConfig(internalName)(WebhookValidatorConfig.format)
+    val config     = readConfig.getOrElse(WebhookValidatorConfig.default)
+    if (readConfig.isEmpty) {
+      val reason = WebhookValidatorConfig.format.reads(ctx.config).fold(_.flatMap(_._2).flatMap(_.messages).mkString(", "), _ => "--")
+      logger.error(s"[Webhook Validator] invalid configuration, rejecting request: $reason")
+      Left(Results.Unauthorized(Json.obj("error" -> "invalid webhook configuration"))).vfuture
+    } else if (config.secret.isEmpty) {
       logger.warn("[Webhook Validator] no secret configured, rejecting request")
       Left(Results.Unauthorized(Json.obj("error" -> "webhook secret not configured"))).vfuture
     } else {
@@ -161,12 +181,8 @@ class WebhookPayloadValidator extends NgRequestTransformer {
           if (logger.isDebugEnabled) logger.debug(s"[Webhook Validator] missing ${config.signatureHeader} header")
           Left(Results.Unauthorized(Json.obj("error" -> s"missing ${config.signatureHeader} header"))).vfuture
         case Some(rawSignatureHeader) =>
-          // Extract actual signature value from the header (e.g. Stripe: "t=...,v1=<sig>")
-          val receivedSignature: String =
-            if (config.signatureExtractionRegex.nonEmpty)
-              config.signatureExtractionRegex.r.findFirstMatchIn(rawSignatureHeader).map(_.group(1)).getOrElse(rawSignatureHeader)
-            else
-              rawSignatureHeader
+          // Extract actual signature values from the header (e.g. Stripe: "t=...,v1=<sig>")
+          val receivedSignatures: Seq[String] = WebhookSignature.received(rawSignatureHeader, config.signatureExtractionRegex)
 
           // Resolve timestamp when the template needs it
           val needsTimestamp = config.signingPayloadTemplate.contains("{timestamp}")
@@ -185,16 +201,14 @@ class WebhookPayloadValidator extends NgRequestTransformer {
               Left(Results.Unauthorized(Json.obj("error" -> s"missing timestamp"))).vfuture
             case Some(timestamp) =>
               ctx.otoroshiRequest.body.runFold(ByteString.empty)(_ ++ _).map { bodyBytes =>
-                val signingPayload    = buildSigningPayload(config.signingPayloadTemplate, bodyBytes, timestamp)
-                val computedHash      = computeHmac(config.algorithm, config.secret, signingPayload)
-                val expectedSignature = s"${config.prefix}$computedHash"
+                val expectedSignature = WebhookSignature.compute(config, bodyBytes, timestamp)
 
                 if (logger.isDebugEnabled) {
                   logger.debug(s"[Webhook Validator] expected : $expectedSignature")
-                  logger.debug(s"[Webhook Validator] received : $receivedSignature")
+                  logger.debug(s"[Webhook Validator] received : ${receivedSignatures.mkString(", ")}")
                 }
 
-                if (expectedSignature.constantTimeEquals(receivedSignature)) {
+                if (receivedSignatures.exists(expectedSignature.constantTimeEquals)) {
                   // Re-emit the already-consumed body so downstream plugins / the backend still see it
                   Right(ctx.otoroshiRequest.copy(body = Source.single(bodyBytes)))
                 } else {

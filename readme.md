@@ -13,8 +13,8 @@ The plugin:
 3. Builds the signing payload by applying the `signing_payload_template` (e.g. `{timestamp}.{body}` for Stripe, `v0:{timestamp}:{body}` for Slack, or plain `{body}` for most providers).
 4. Computes `HMAC-<algorithm>(secret, signingPayload)` using the configured secret and algorithm.
 5. Prepends the configured prefix to the hex-encoded hash to form the expected signature.
-6. Optionally extracts the actual signature from the header value using a regex (e.g. `v1=([^,]+)` for Stripe).
-7. Compares the result (constant-time, to prevent timing attacks) against the extracted or raw signature header value.
+6. Optionally extracts the actual signatures from the header value using a regex (e.g. `v1=([^,]+)` for Stripe, which sends several of them while a secret is being replaced).
+7. Compares the result (constant-time, to prevent timing attacks) against the extracted signatures, one of them being enough, or against the raw signature header value.
 8. Forwards the request to your backend unchanged when the signature is valid.
 9. Returns **401 Unauthorized** when the signature is missing, the timestamp cannot be resolved, or the signature is invalid.
 
@@ -170,14 +170,13 @@ $ curl -X POST 'http://otoroshi-api.oto.tools:8080/api/routes' \
 | `signing_payload_template`   | `string` | no       | `{body}`                 | Template for the HMAC input. Supports `{body}` (raw body) and `{timestamp}`. Examples: `{timestamp}.{body}` (Stripe), `v0:{timestamp}:{body}` (Slack). |
 | `timestamp_header`           | `string` | no       | `""`                     | Name of a separate HTTP header containing the timestamp (e.g. `X-Slack-Request-Timestamp` for Slack).                               |
 | `timestamp_extraction_regex` | `string` | no       | `""`                     | Regex with one capture group to extract the timestamp from the **signature header** value (e.g. `t=([^,]+)` for Stripe).             |
-| `signature_extraction_regex` | `string` | no       | `""`                     | Regex with one capture group to extract the actual signature from the **signature header** value (e.g. `v1=([^,]+)` for Stripe). When empty the full header value is used. |
+| `signature_extraction_regex` | `string` | no       | `""`                     | Regex with one capture group to extract the actual signature from the **signature header** value (e.g. `v1=([^,]+)` for Stripe). Every match is tried. When empty the full header value is used. |
 
 ```json
 {
   "secret": "your-webhook-secret",
   "signature_header": "X-Hub-Signature-256",
   "algorithm": "HmacSHA256",
-  "prefix": "sha256=",
   "signing_payload_template": "{body}",
   "timestamp_header": "",
   "timestamp_extraction_regex": "",
@@ -203,6 +202,7 @@ $ curl -X POST 'http://otoroshi-api.oto.tools:8080/api/routes' \
 | `401 Unauthorized` | `{ "error": "missing timestamp" }`             | The timestamp could not be resolved (missing header or regex did not match). |
 | `401 Unauthorized` | `{ "error": "invalid signature" }`             | The computed HMAC does not match the header value. |
 | `401 Unauthorized` | `{ "error": "webhook secret not configured" }` | The plugin `secret` field is empty. |
+| `401 Unauthorized` | `{ "error": "invalid webhook configuration" }` | The `algorithm` does not exist or a regex cannot be read: the logs say which. |
 
 
 ## Security notes
